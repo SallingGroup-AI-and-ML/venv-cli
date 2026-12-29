@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Bug fixes
+
+* `venv install` now checks requirements with pip 22.2 or later before clearing the environment. Failed installs and uninstalls restore the original requirements file. [#40](https://github.com/SallingGroup-AI-and-ML/venv-cli/issues/40)
+
 ## [v2.1.0](https://github.com/SallingGroup-AI-and-ML/venv-cli/releases/tag/v2.1.0) (2026-10-22)
 
 ### Minor changes

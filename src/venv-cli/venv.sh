@@ -249,7 +249,8 @@ venv::install() {
   if venv::_check_if_help_requested "$1"; then
     echo "venv install [requirement specifiers] [OPTIONS]"
     echo
-    echo "Clear the environment, then install requirements from a requirements file, like 'requirements.txt' or 'requirements.lock'."
+    echo "Check requirements with pip (22.2 or later) before clearing and reinstalling the environment."
+    echo "If the check fails, the environment is left intact and changes to the requirements file are undone."
     echo "Installed packages are then locked into the corresponding .lock-file, e.g. 'venv install -r requirements.txt'" will lock packages into
     echo "'requirements.lock'. This step is skipped if '--skip-lock' or '-s' is specified, or when installing directly from a .lock-file."
     echo
@@ -352,18 +353,70 @@ venv::install() {
     return "${_fail}"
   fi
 
-  # Add package specifiers to requirements file if they are not already there
-  if [ "${#package_args[@]}" -gt 0 ]; then
-    # Create the requirements file if it doesn't already exist, otherwise the next command will fail
-    if [ ! -f "${requirements_file}" ]; then
-      touch "${requirements_file}"
-    fi
+  if ! venv::_check_venv_activated; then
+    return "${_fail}"
+  fi
 
-    # Make a temporary backup of the requirements file, in case something fails
-    venv::_create_backup_file "${requirements_file}"
-    if ! venv::_add_packages_to_requirements "${requirements_file}" "${package_args[@]}"; then
+  # Only create a missing file when the user supplies packages to put in it.
+  local created_file=false
+  if [ "${#package_args[@]}" -gt 0 ]; then
+    if [ -f "${requirements_file}" ]; then
+      venv::_create_backup_file "${requirements_file}" || return "${_fail}"
+    elif [ -e "${requirements_file}" ] || [ -L "${requirements_file}" ]; then
+      venv::raise "Not a regular file: ${requirements_file}"
+      return "${_fail}"
+    else
+      touch -- "${requirements_file}" || return "${_fail}"
+      created_file=true
+    fi
+  elif [ ! -f "${requirements_file}" ] || [ ! -r "${requirements_file}" ]; then
+    venv::raise "Cannot read requirements file: ${requirements_file}"
+    return "${_fail}"
+  fi
+
+  local pip_install_args=()
+  if [ -n "${ZSH_VERSION:-}" ]; then
+    # zsh requires explicit word splitting for scalar expansions.
+    pip_install_args=( ${=pip_args} )
+  else
+    pip_install_args=( ${pip_args} )
+  fi
+
+  if [ "${#package_args[@]}" -gt 0 ]; then
+    if ! venv::_add_packages_to_requirements "${requirements_file}" "${package_args[@]}" ||
+       ! venv::_install_requirements "${requirements_file}" "${constraint_args[@]}" "${pip_install_args[@]}"; then
+      if "${created_file}"; then
+        rm -- "${requirements_file}"
+      else
+        venv::_restore_backup_file "${requirements_file}"
+      fi
       return "${_fail}"
     fi
+    if ! "${created_file}"; then
+      venv::_remove_backup_file "${requirements_file}"
+    fi
+  elif ! venv::_install_requirements "${requirements_file}" "${constraint_args[@]}" "${pip_install_args[@]}"; then
+    return "${_fail}"
+  fi
+
+  # Lock the installed packages into a .lock-file
+  local lock_file="$(venv::_get_lock_from_requirements "${requirements_file}")"
+  if "${skip_lock}" || [ "${requirements_file}" = "${lock_file}" ]; then
+    venv::color_echo "${_yellow}" "Skipping locking packages to ${lock_file}"
+    return "${_success}"
+  fi
+  venv::lock "${lock_file}"
+}
+
+venv::_install_requirements() {
+  local requirements_file="$1"
+  shift
+  local install_args=( --require-virtualenv --use-pep517 -r "${requirements_file}" "$@" )
+
+  # Resolve as if the environment were empty, including nested requirements and constraints.
+  venv::color_echo "${_green}" "Checking requirements from ${requirements_file}"
+  if ! pip install --dry-run --ignore-installed "${install_args[@]}"; then
+    return "${_fail}"
   fi
 
   # Clear the environment before running pip install to avoid orphaned packages
@@ -373,27 +426,7 @@ venv::install() {
   fi
 
   venv::color_echo "${_green}" "Installing requirements from ${requirements_file}"
-  local pip_install_args=()
-  if [ -n "${ZSH_VERSION:-}" ]; then
-    # zsh requires explicit word splitting for scalar expansions.
-    pip_install_args=( ${=pip_args} )
-  else
-    pip_install_args=( ${pip_args} )
-  fi
-  if ! pip install --require-virtualenv --use-pep517 -r "${requirements_file}" "${constraint_args[@]}" "${pip_install_args[@]}"; then
-    return "${_fail}"
-  fi
-
-  # Remove the backup file if installation went well
-  venv::_remove_backup_file "${requirements_file}"
-
-  # Lock the installed packages into a .lock-file
-  local lock_file="$(venv::_get_lock_from_requirements "${requirements_file}")"
-  if "${skip_lock}" || [ "${requirements_file}" = "${lock_file}" ]; then
-    venv::color_echo "${_yellow}" "Skipping locking packages to ${lock_file}"
-    return "${_success}"
-  fi
-  venv::lock "${lock_file}"
+  pip install "${install_args[@]}"
 }
 
 venv::_add_packages_to_requirements() {
@@ -407,7 +440,7 @@ venv::_add_packages_to_requirements() {
     if [ -z "${package_name}" ]; then
       # Append the package spec directly to the requirements file if the package name could not be extracted
       venv::color_echo "${_yellow}" "Could not extract package name from '${package_spec}', adding directly to ${requirements_file}"
-      echo "${package_spec}" >> "${requirements_file}"
+      echo "${package_spec}" >> "${requirements_file}" || return "${_fail}"
       continue
     fi
 
@@ -415,11 +448,11 @@ venv::_add_packages_to_requirements() {
     if command grep -q "^${package_name}" "${requirements_file}"; then
       # Replace package from requirements file if it's already there
       echo "Replacing existing ${package_name} requirement with '${package_spec}' in ${requirements_file}"
-      sed -i "s|^${package_name}.*$|${package_spec}|g" "${requirements_file}"
+      sed --follow-symlinks -i "s|^${package_name}.*$|${package_spec}|g" "${requirements_file}" || return "${_fail}"
     else
       # Add package to requirements file if it's not already there
       echo "Adding '${package_spec}' to ${requirements_file}"
-      echo "${package_spec}" >> "${requirements_file}"
+      echo "${package_spec}" >> "${requirements_file}" || return "${_fail}"
     fi
   done
 
@@ -526,27 +559,28 @@ venv::uninstall() {
     return "${_fail}"
   fi
 
-  # Make a temporary backup of the requirements file, in case something fails
-  venv::_create_backup_file "${requirements_file}"
+  # Keep the backup until the reinstall has succeeded.
+  venv::_create_backup_file "${requirements_file}" || return "${_fail}"
 
   # Remove package names from requirements file
-  if ! venv::_remove_packages_from_requirements "${requirements_file}" "${package_names[@]}"; then
-    return "${_fail}"
-  fi
-  if [ "$?" -eq 2 ]; then
+  local remove_status=0
+  venv::_remove_packages_from_requirements "${requirements_file}" "${package_names[@]}" || remove_status="$?"
+  if [ "${remove_status}" -eq 2 ]; then
     # If none of the packages were found in the requirements file, return without reinstalling
     venv::_remove_backup_file "${requirements_file}"
     return "${_success}"
+  elif [ "${remove_status}" -ne 0 ]; then
+    venv::_restore_backup_file "${requirements_file}"
+    return "${_fail}"
   fi
-
-  # Remove the backup file if everything went well
-  venv::_remove_backup_file "${requirements_file}"
 
   # Reinstall the environment from the requirements file. Pass through additional arguments
   venv::color_echo "${_green}" "Reinstalling requirements from ${requirements_file}"
   if ! venv::install -r "${requirements_file}" ${skip_lock} --pip-args="${pip_args}"; then
+    venv::_restore_backup_file "${requirements_file}"
     return "${_fail}"
   fi
+  venv::_remove_backup_file "${requirements_file}"
 }
 
 venv::_remove_packages_from_requirements() {
@@ -562,7 +596,7 @@ venv::_remove_packages_from_requirements() {
       continue
     fi
     # Remove the package from the requirements file
-    sed -i "/^${package_name}/d" "${requirements_file}"
+    sed --follow-symlinks -i "/^${package_name}/d" "${requirements_file}" || return "${_fail}"
     packages_removed=$((packages_removed+1))
     echo "Removed '${package_name}' from ${requirements_file}"
   done
@@ -579,15 +613,27 @@ venv::_remove_packages_from_requirements() {
 
 venv::_create_backup_file() {
   local file="$1"
-  if [ -f "${file}" ]; then
-    cp "${file}" "${file}.bak"
+  if [ ! -f "${file}" ] || [ ! -w "${file}" ]; then
+    venv::raise "Cannot edit requirements file: ${file}"
+    return "${_fail}"
   fi
+  if [ -e "${file}.bak" ] || [ -L "${file}.bak" ]; then
+    venv::raise "Backup already exists: ${file}.bak"
+    return "${_fail}"
+  fi
+  cp -p -- "${file}" "${file}.bak"
+}
+
+venv::_restore_backup_file() {
+  local file="$1"
+  # Copy back through a symlink instead of replacing it with the backup.
+  cp -p -- "${file}.bak" "${file}" && venv::_remove_backup_file "${file}"
 }
 
 venv::_remove_backup_file() {
   local backup_file="$1"
   if [ -f "${backup_file}.bak" ]; then
-    rm "${backup_file}.bak"
+    rm -- "${backup_file}.bak"
   fi
 }
 

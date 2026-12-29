@@ -45,8 +45,16 @@ def test_venv_install_not_activated(tmp_path: Path, monkeypatch: pytest.MonkeyPa
 
 
 _mock_install_commands = [
+    'export VIRTUAL_ENV="$PWD/.venv"',
     "venv::clear() { touch clear-called; }",
-    'pip() { printf "%s\\n" "$@" > pip-args; return "${PIP_EXIT_CODE:-0}"; }',
+    """pip() {
+        if [ "$2" = --dry-run ]; then
+            printf "%s\\n" "$@" > check-args
+            return "${CHECK_EXIT_CODE:-0}"
+        fi
+        printf "%s\\n" "$@" > pip-args
+        return "${PIP_EXIT_CODE:-0}"
+    }""",
     'venv::lock() { printf "%s\\n" "$@" > lock-args; }',
 ]
 
@@ -73,8 +81,7 @@ def test_venv_install_constraints(constraint_args: list[str], tmp_path: Path):
         cwd=tmp_path,
     )
 
-    assert (tmp_path / "pip-args").read_text().splitlines() == [
-        "install",
+    expected = [
         "--require-virtualenv",
         "--use-pep517",
         "-r",
@@ -83,6 +90,14 @@ def test_venv_install_constraints(constraint_args: list[str], tmp_path: Path):
         "--no-cache-dir",
         "--pre",
     ]
+    assert (tmp_path / "check-args").read_text().splitlines() == [
+        "install",
+        "--dry-run",
+        "--ignore-installed",
+        *expected,
+    ]
+    assert (tmp_path / "pip-args").read_text().splitlines() == ["install", *expected]
+    assert (tmp_path / "clear-called").exists()
     assert (tmp_path / "requirements.txt").read_text() == "demo-package\n"
     assert (tmp_path / "lock-args").read_text() == "requirements.lock\n"
 
@@ -126,14 +141,100 @@ def test_venv_install_constraint_requires_filename(flag: str, tmp_path: Path):
     assert not (tmp_path / "pip-args").exists()
 
 
+@pytest.mark.parametrize("args", ["", "-r missing.txt", "--requirement 'missing file.lock'"])
+def test_venv_install_missing_requirements(args: str, tmp_path: Path):
+    with pytest.raises(subprocess.CalledProcessError):
+        run_command([*_mock_install_commands, f"venv install {args}"], cwd=tmp_path)
+
+    assert not (tmp_path / "check-args").exists()
+    assert not (tmp_path / "clear-called").exists()
+    assert not (tmp_path / "pip-args").exists()
+    assert not (tmp_path / "lock-args").exists()
+
+
 def test_venv_install_constraint_pip_failure(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
-    monkeypatch.setenv("PIP_EXIT_CODE", "1")
+    (tmp_path / "requirements.txt").write_text("demo-package\n")
+    monkeypatch.setenv("CHECK_EXIT_CODE", "1")
     with pytest.raises(subprocess.CalledProcessError):
         run_command(
             [*_mock_install_commands, "venv install -c missing.txt"],
             cwd=tmp_path,
         )
-    assert (tmp_path / "pip-args").exists()
+    assert (tmp_path / "check-args").exists()
+    assert not (tmp_path / "clear-called").exists()
+    assert not (tmp_path / "pip-args").exists()
+    assert not (tmp_path / "lock-args").exists()
+
+
+@pytest.mark.parametrize("command", ["install demo-package==2", "uninstall demo-package"])
+@pytest.mark.parametrize("failure", ["CHECK_EXIT_CODE", "PIP_EXIT_CODE"])
+def test_failed_reinstall_restores_requirements(
+    command: str, failure: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    requirements = tmp_path / "custom requirements.txt"
+    original = "# Keep this line\nother-package\ndemo-package==1\n"
+    requirements.write_text(original)
+    monkeypatch.setenv(failure, "1")
+    with pytest.raises(subprocess.CalledProcessError):
+        run_command([*_mock_install_commands, f"venv {command} -r {quote(requirements.name)}"], cwd=tmp_path)
+
+    assert requirements.read_text() == original
+    assert not (tmp_path / f"{requirements.name}.bak").exists()
+    assert (tmp_path / "clear-called").exists() == (failure == "PIP_EXIT_CODE")
+    assert not (tmp_path / "lock-args").exists()
+
+
+def test_failed_install_does_not_leave_new_requirements(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setenv("CHECK_EXIT_CODE", "1")
+    with pytest.raises(subprocess.CalledProcessError):
+        run_command([*_mock_install_commands, "venv install unknown-package"], cwd=tmp_path)
+
+    assert not (tmp_path / "clear-called").exists()
+    assert not (tmp_path / "requirements.txt").exists()
+    assert not (tmp_path / "requirements.txt.bak").exists()
+
+
+def test_venv_install_preserves_existing_backup(tmp_path: Path):
+    requirements = tmp_path / "requirements.txt"
+    requirements.write_text("demo-package\n")
+    backup = tmp_path / "requirements.txt.bak"
+    backup.write_text("previous-package\n")
+
+    with pytest.raises(subprocess.CalledProcessError):
+        run_command([*_mock_install_commands, "venv install other-package"], cwd=tmp_path)
+    assert requirements.read_text() == "demo-package\n"
+    assert not (tmp_path / "clear-called").exists()
+    run_command([*_mock_install_commands, "venv install"], cwd=tmp_path)
+    assert backup.read_text() == "previous-package\n"
+
+
+@pytest.mark.parametrize("command", ["install new-package", "install demo-package==2", "uninstall demo-package"])
+def test_failed_reinstall_preserves_symlink(command: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    requirements = tmp_path / "requirements.txt"
+    target = tmp_path / "shared.txt"
+    target.write_text("demo-package==1\n")
+    requirements.symlink_to(target)
+    monkeypatch.setenv("CHECK_EXIT_CODE", "1")
+
+    with pytest.raises(subprocess.CalledProcessError):
+        run_command([*_mock_install_commands, f"venv {command}"], cwd=tmp_path)
+
+    assert requirements.is_symlink()
+    assert target.read_text() == "demo-package==1\n"
+    assert not (tmp_path / "clear-called").exists()
+
+
+def test_venv_install_rolls_back_if_clear_fails(tmp_path: Path):
+    requirements = tmp_path / "requirements.txt"
+    requirements.write_text("demo-package\n")
+    with pytest.raises(subprocess.CalledProcessError):
+        run_command(
+            [*_mock_install_commands, "venv::clear() { return 1; }", "venv install other-package"],
+            cwd=tmp_path,
+        )
+
+    assert requirements.read_text() == "demo-package\n"
+    assert not (tmp_path / "pip-args").exists()
     assert not (tmp_path / "lock-args").exists()
 
 

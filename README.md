@@ -116,7 +116,11 @@ $ venv install <package>
 This will install the `<package>` in the current environment. However, it does more than that.
 A main design philosophy of `venv-cli` is to always keep the current environment in a reproducible state. For this reason, `venv-cli` aims to always keep a requirements file up to date with that state.
 
-This means that when running `venv install <package>`, the package is first added (or appended) to a `requirements.txt` file in the current folder, and then the command `venv install -r requirements.txt` is run, which clears the entire environment and reinstalls it from scratch using the requirements specified in `requirements.txt`.
+When running `venv install <package>`, the package is first added to `requirements.txt` in the current folder. If the file does not exist, it is created. Running `venv install -r requirements.txt` without specifying packages requires an existing file.
+
+Before clearing the environment, `venv install` checks the full set of requirements with `pip install --dry-run --ignore-installed` (pip 22.2 or later). A missing file, unknown package or dependency conflict stops the command without uninstalling any packages.
+
+If the check succeeds, the environment is cleared and reinstalled from scratch. If either the check or installation fails, changes made to the requirements file are undone. A failure after clearing, such as a wheel build error, can still leave the environment incomplete.
 
 Unlike `pip install <package>`, which leaves no trace, this ensures that the `requirements.txt` keeps a record of the packages that have been manually installed.
 
